@@ -1,0 +1,260 @@
+# API `procs-core`
+
+`procs` превращает процессы ОС в приложения: сгруппированный снимок содержит PID, единый путь к исполняемому файлу, имя, GUI-признак, необязательную телеметрию и отложенную иконку. Поддерживаются Linux и Windows 10/11.
+
+## Архитектура
+
+**Unified Core** — `AppSnapshot`, `AppGroup`, `ProcessInfo`, `ProcessStats`, `GroupStats`, `SnapshotOptions` и `IconData`. Эти типы одинаковы на обеих ОС, сериализуются через Serde и не требуют `cfg` в прикладном коде.
+
+**Platform Edge** — поле `AppGroup.platform: PlatformMeta`. `PlatformMeta::Linux` содержит cgroup, desktop ID, Flatpak ID и UID; `PlatformMeta::Windows` — AUMID, PE-метаданные, session ID и UWP-признак. Платформенные Win32/`/proc` типы не входят в публичный API.
+
+`ProcsMonitor` владеет платформенным коллектором, историей CPU-замеров и кэшем иконок. Снимок не содержит пиксели иконки: сначала вызывается `snapshot`, затем `get_icon` только для видимых в UI элементов.
+
+## Публичный API
+
+```rust
+pub struct ProcsMonitor { /* приватное состояние */ }
+#[derive(Clone)]
+pub struct IconLoader { /* потокобезопасный кэш иконок */ }
+
+impl ProcsMonitor {
+    pub fn new() -> Self;
+    pub fn icon_loader(&self) -> IconLoader;
+    pub fn snapshot(&mut self, options: SnapshotOptions) -> Result<AppSnapshot>;
+    pub fn process_details(&mut self, pid: u32) -> Result<ProcessDetails>;
+    #[cfg(feature = "control")]
+    pub fn terminate_process(&mut self, pid: u32) -> Result<()>;
+    pub fn watch(self, options: SnapshotOptions, interval: Duration) -> ProcessStream;
+    pub fn get_icon(&mut self, key: &str) -> Result<Option<IconData>>;
+    pub fn clear_icon_cache(&mut self);
+}
+
+pub fn current_os() -> OsKind;
+```
+
+`ProcsMonitor::default()` эквивалентен `new()`. Один монитор следует переиспользовать: это даёт CPU-дельты между снимками и предотвращает повторное чтение иконок. Монитор можно переместить в фоновый поток, но параллельные вызовы требуют внешней синхронизации из-за `&mut self`.
+
+### Параметры снимка
+
+```rust
+pub struct SnapshotOptions {
+    pub include_background: bool,
+    pub include_processes: bool,
+    pub include_stats: bool,
+    pub include_system: bool,
+}
+```
+
+- `SnapshotOptions::fast()` и `Default`: только GUI-приложения, без детализации процессов и телеметрии. Это режим Split Tunneling.
+- `SnapshotOptions::full()` включает все параметры. Это режим Task Manager.
+- `include_system = false` удаляет группы с `owner == OwnerKind::System`. Группы `Mixed` сохраняются, поскольку содержат пользовательские процессы; `Unknown` тоже сохраняется. Это не то же самое, что `include_background`: фоновый процесс может принадлежать текущему пользователю, а GUI-процесс — системе.
+- `include_background = false` удаляет группы, в которых ни один процесс не признан GUI. Дочерние фоновые процессы GUI-группы сохраняются.
+- `include_processes = false` возвращает пустой `processes`, но всегда заполняет `pids`.
+- `include_stats = false` возвращает `stats = None` у групп и процессов. При включении первый вызов занимает около 100 мс для получения начальной CPU-дельты. Для новых процессов без предыдущего замера CPU равен нулю.
+
+`GroupStats.cpu_usage_percent` — сумма CPU процессов группы; `memory_rss_bytes` — сумма RSS/Working Set; `process_count` совпадает с `pids.len()`. `ProcessStats` содержит соответствующие значения одного процесса.
+
+### Данные снимка
+
+- `AppSnapshot`: `timestamp_ms` (Unix time в миллисекундах), `os: OsKind`, `apps: Vec<AppGroup>`.
+- `AppGroup`: стабильный нормализованный `id`, человекочитаемое `name`, основной `exe_path`, `is_gui`, `owner`, отсортированные `pids`, необязательные `processes`/`stats`, `icon_key` и `platform`.
+- `ProcessInfo`: `pid`, `ppid`, имя, путь, аргументы `cmdline`, `owner: ProcessOwner` и необязательные статистики. На Windows без дополнительных привилегированных WMI-запросов `cmdline` содержит доступный путь к образу как первый элемент.
+- `OsKind`: `Linux`, `Windows` или `Macos` (в JSON — `linux`/`windows`/`macos`; сбор данных реализован для Linux и Windows, на остальных платформах `snapshot`/`process_details` возвращают `ProcsError::Platform`).
+- `IconData`: `Png(Vec<u8>)`, `Rgba { width, height, bytes }` (плотный RGBA, 4 байта на пиксель) или `Svg(Vec<u8>)`.
+
+Все перечисленные типы данных, включая `PlatformMeta`, `LinuxAppMeta`, `WindowsAppMeta`, `ProcsError` и `SnapshotOptions`, реализуют `Serialize`, `Deserialize`, `Debug` и `Clone`.
+
+### Владельцы и системные процессы
+
+`OwnerKind` принимает значения `CurrentUser`, `OtherUser`, `System`, `Mixed` (только для группы) и `Unknown`. `ProcessOwner` дополнительно содержит `id` и `name`: на Linux это UID и имя из `/etc/passwd`, на Windows — строковый SID и `DOMAIN\\account`. Недоступный токен или исчезнувший процесс дают `Unknown`, а не ошибку всего снимка.
+
+На Linux системными считаются root, UID меньше 1000 и учётные записи с shell `nologin`/`false`; текущий непривилегированный UID — `CurrentUser`. На Windows системными считаются Local System, Local Service и Network Service; остальные SID сравниваются с SID текущего пользователя. Классификация Linux опирается на стандартное соглашение UID, поэтому при нестандартной схеме учётных записей приложение может дополнительно использовать точные `uid`/`name`.
+
+### Детали процесса
+
+`process_details(pid)` читает один процесс по требованию и не сбрасывает историю CPU снимков. При включённом Cargo-флаге `control` доступен `terminate_process(pid)` (по умолчанию отключён, чтобы читающие мониторы не тянули управление процессами); он запрашивает завершение через SIGTERM на Linux и `TerminateProcess` на Windows и отклоняет системные PID (`<= 1` на Linux, `<= 4` на Windows). `ProcessDetails` содержит базовый `ProcessInfo`, `started_at_ms`, `state`, накопленные user/kernel CPU в миллисекундах, `DetailedMemory`, `IoStats`, число потоков и открытых дескрипторов (Linux) или handles (Windows), приоритет и дочерние PID. Linux дополнительно возвращает UID, GID, cgroup и nice; Windows — session ID и priority class. Недоступные отдельные поля равны `None`; завершение самого запрошенного процесса возвращает ошибку.
+
+### Потоковые обновления
+
+`watch(self, options, interval)` перемещает монитор в worker thread и возвращает `ProcessStream` с `recv()`, `recv_timeout()`, `try_recv()` и `stop()`. Чтобы продолжать загружать иконки после вызова `watch`, заранее вызовите `monitor.icon_loader()`. Каждый `Result<ProcessUpdate>` содержит полный снимок, `sequence` и отсортированные по PID изменения `ProcessChange::{Added, Updated, Removed}`. `Updated` охватывает изменения stats (с порогом `0.05%` для CPU), владельца и остальных полей `ProcessInfo`. Первое событие — исходный полный снимок без дельт. Для него и последующих событий `include_processes` принудительно включается, поэтому дельты всегда содержат полные данные процесса.
+
+`stop()` и `Drop` немедленно пробуждают поток через `Condvar` и дожидаются его завершения (`join`); уже поставленные в очередь события остаются доступными. Канал ограничен (ёмкость 4 снимка, минимальный интервал 100 мс): при переполнении старый кадр не копится в памяти. Платформенные коллекторы переиспользуют историю CPU, TTL-кэш desktop-файлов/учётных записей/иконок Linux и SID/имён владельцев Windows; иконки не загружаются потоком автоматически.
+
+```rust
+use procs_core::{ProcessChange, ProcsMonitor, SnapshotOptions};
+use std::time::Duration;
+
+let stream = ProcsMonitor::new().watch(SnapshotOptions::full(), Duration::from_secs(1));
+while let Ok(update) = stream.recv() {
+    let update = update?;
+    println!("snapshot #{}, apps={}", update.sequence, update.snapshot.apps.len());
+    for change in update.changes {
+        match change {
+            ProcessChange::Added { process } => println!("+ {} {}", process.pid, process.name),
+            ProcessChange::Updated { process } => println!("~ {} {}", process.pid, process.name),
+            ProcessChange::Removed { pid } => println!("- {pid}"),
+        }
+    }
+}
+# Ok::<(), procs_core::ProcsError>(())
+```
+
+### Ошибки
+
+Публичный псевдоним — `Result<T> = std::result::Result<T, ProcsError>`.
+
+- `ProcsError::Io(String)` — ошибка чтения `/proc`, файла иконки или другого системного ресурса.
+- `ProcsError::Platform(String)` — ошибка Win32/формата системных данных или неподдерживаемая ОС.
+- `ProcsError::InvalidIconKey(String)` — ключ пустой либо не имеет префикса текущей ОС.
+
+Ошибки сериализуются с тегом `kind` и строкой `message`. Гонки завершения отдельных процессов не отменяют весь снимок: такие процессы пропускаются. Недоступные поля получают значение `None`.
+
+## Платформенная поддержка и фоллбэки
+
+| Возможность | Linux | Windows | Если доступ ограничен |
+|---|---|---|---|
+| PID, PPID, имя | `/proc/<pid>/stat` | Toolhelp32 | Процесс при исчезновении пропускается |
+| `exe_path` | `/proc/<pid>/exe` | `QueryFullProcessImageNameW` | `None`; группировка продолжается по PPID/имени |
+| Группировка | Desktop/exe identity, app/snap/Flatpak scope, затем PPID + нормализованный exe; помощники из приватного каталога приложения | AUMID, затем ближайший GUI-родитель и дерево exe | Отдельная группа дерева/PID |
+| Имя приложения | `Name=` из `.desktop`, затем имя exe | `FileDescription`, затем имя exe | Имя процесса без `.exe` |
+| `is_gui` | видимый `.desktop`, DISPLAY/WAYLAND_DISPLAY, app scope | Видимое окно верхнего уровня | `false`; такая группа скрыта в быстром режиме |
+| `desktop_id`, `flatpak_id` | Стандартные XDG, Flatpak и Snap каталоги | Не применимо | `None` |
+| AUMID, UWP | Не применимо | `GetApplicationUserModelId`, путь `WindowsApps` | `None`, `is_uwp` по доступному пути |
+| PE CompanyName | Не применимо | Version Info | `None` |
+| UID / session ID | `/proc/<pid>/status` | `ProcessIdToSessionId` | `None` |
+| RSS | `VmRSS` | `K32GetProcessMemoryInfo` | `0` у процесса при включённой телеметрии |
+| CPU | Дельта jiffies и `/proc/stat` | Дельта `GetProcessTimes` и времени | `0` для нового/недоступного процесса |
+| Иконка | `Icon=`, XDG icons/pixmaps, Flatpak; PNG или SVG | `ExtractIconExW`, HICON → RGBA | `Ok(None)`; отрицательный результат кэшируется |
+
+На Linux учитываются `XDG_DATA_DIRS`, `XDG_DATA_HOME`, `~/.local/share/applications`, `/usr/share/applications`, Flatpak exports и Snap. Desktop-идентичность имеет приоритет над унаследованным чужим scope: например, Chrome, запущенный из графической оболочки, не сливается с ней, а его renderer/crashpad-процессы остаются в группе Chrome. `NoDisplay=true` само по себе не делает процесс GUI. На Windows пути нормализуются без учёта регистра; на Linux регистр сохраняется.
+
+## Пример 1: Tauri / Split Tunneling
+
+```rust
+use procs_core::{AppGroup, IconData, ProcsMonitor, SnapshotOptions};
+use std::sync::Mutex;
+
+struct Apps(Mutex<ProcsMonitor>);
+
+#[tauri::command]
+fn list_apps(state: tauri::State<'_, Apps>) -> Result<Vec<AppGroup>, String> {
+    let snapshot = state
+        .0
+        .lock()
+        .map_err(|_| "monitor lock poisoned".to_owned())?
+        .snapshot(SnapshotOptions::fast())
+        .map_err(|error| error.to_string())?;
+    Ok(snapshot.apps)
+}
+
+#[tauri::command]
+fn app_icon(key: String, state: tauri::State<'_, Apps>) -> Result<Option<IconData>, String> {
+    state
+        .0
+        .lock()
+        .map_err(|_| "monitor lock poisoned".to_owned())?
+        .get_icon(&key)
+        .map_err(|error| error.to_string())
+}
+```
+
+Для IPC можно сериализовать `IconData::Png`/`Svg` как байты либо перекодировать `Rgba` в PNG на стороне приложения.
+
+## Пример 2: Task Manager
+
+```rust
+use procs_core::{PlatformMeta, ProcsMonitor, SnapshotOptions};
+
+fn print_task_manager() -> procs_core::Result<()> {
+    let mut monitor = ProcsMonitor::new();
+    let snapshot = monitor.snapshot(SnapshotOptions::full())?;
+    for app in snapshot.apps {
+        let stats = app.stats.as_ref();
+        println!("{}: {:?}, PIDs: {:?}", app.name, stats, app.pids);
+        match app.platform {
+            PlatformMeta::Linux(meta) => {
+                println!("cgroup={:?}, desktop={:?}", meta.cgroup_unit, meta.desktop_id);
+            }
+            PlatformMeta::Windows(meta) => {
+                println!("AUMID={:?}, company={:?}", meta.app_user_model_id, meta.company_name);
+            }
+        }
+        for process in app.processes {
+            println!("  {} {:?}", process.pid, process.cmdline);
+        }
+    }
+    Ok(())
+}
+```
+
+## Примеры JSON `procs-cli`
+
+Команда `procs list --json` возвращает один объект `AppSnapshot`. Ниже сокращённые примеры с одним приложением.
+
+Linux:
+
+```json
+{
+  "timestamp_ms": 1760000000000,
+  "os": "linux",
+  "apps": [{
+    "id": "org.mozilla.firefox",
+    "name": "Firefox",
+    "exe_path": "/usr/lib/firefox/firefox",
+    "is_gui": true,
+    "owner": "current_user",
+    "pids": [4100, 4150, 4201],
+    "processes": [],
+    "stats": null,
+    "icon_key": "linux:icon:firefox",
+    "platform": {
+      "os": "linux",
+      "cgroup_unit": "app-firefox-4100.scope",
+      "desktop_id": "firefox.desktop",
+      "flatpak_id": "org.mozilla.firefox",
+      "uid": 1000
+    }
+  }]
+}
+```
+
+Windows:
+
+```json
+{
+  "timestamp_ms": 1760000000000,
+  "os": "windows",
+  "apps": [{
+    "id": "c:\\program files\\mozilla firefox\\firefox.exe",
+    "name": "Firefox",
+    "exe_path": "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+    "is_gui": true,
+    "owner": "current_user",
+    "pids": [6200, 6216],
+    "processes": [],
+    "stats": null,
+    "icon_key": "windows:exe:C:\\Program Files\\Mozilla Firefox\\firefox.exe",
+    "platform": {
+      "os": "windows",
+      "app_user_model_id": null,
+      "file_description": "Firefox",
+      "company_name": "Mozilla Corporation",
+      "session_id": 1,
+      "is_uwp": false
+    }
+  }]
+}
+```
+
+## CLI и демо
+
+```text
+cargo run -p procs-cli -- list
+cargo run -p procs-cli -- list --json
+cargo run -p procs-cli -- list --all --stats --hide-system
+cargo run -p procs-cli -- details 1234 --json
+cargo run -p procs-cli -- watch --interval-ms 1000
+cargo run --example demo
+```
+
+`--stats` также включает детализацию процессов. `details` запрашивает один PID, `watch` непрерывно выводит дельты (Ctrl+C для выхода). Демо — минималистичный диспетчер задач с категориями «Приложения», «Фоновые процессы» и «Системные процессы». По умолчанию показываются основные процессы GUI-программ текущего пользователя; переключатель «Дерево процессов» раскрывает дочерние PID через PPID на обеих ОС. Поиск по имени, PID и командной строке автоматически показывает совпадения, их предков и потомков. Таблица поддерживает сортировку, иконки с фиксированным местом под отсутствующую иконку, завершение одного процесса или дерева с подтверждением и окно подробной информации. Снимок обновляется каждые 1,5 секунды.

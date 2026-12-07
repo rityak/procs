@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/procs-core", "crates/procs-cli", "crates/procs-demo"]
+default-members = ["crates/procs-core", "crates/procs-cli"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
