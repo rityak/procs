@@ -46,10 +46,7 @@ procs-core = { path = "../procs/crates/procs-core", features = ["control"] }
 
 ```rust
 let mut monitor = ProcsMonitor::new();
-let mut options = SnapshotOptions::fast();
-options.include_processes = true;
-options.include_system = false;
-let snapshot = monitor.snapshot(options)?;
+let snapshot = monitor.snapshot(SnapshotOptions::picker())?;
 
 for app in &snapshot.apps {
     // В строке пикера: имя, стабильный id, PID группы, ключ иконки.
@@ -65,11 +62,9 @@ for app in &snapshot.apps {
 }
 ```
 
-`SnapshotOptions::fast()` сейчас означает: только GUI-группы, без телеметрии, `include_processes: false`, системные группы остаются (`include_system: true`). Поле `processes` при этом пустое. `pids` и представительский `exe_path` заполнены, путей вспомогательных процессов нет. Для правила нужен снимок с `include_processes: true`, иначе в матчеры попадёт только основной exe.
+Для пикера берите `SnapshotOptions::picker()`: только GUI-группы, с процессами внутри (пути хелперов попадают в правило), без телеметрии и без полностью системных групп, группировка `App`.
 
-Типичный набор для пикера: взять `fast()`, выставить `include_processes = true` и `include_system = false`. Фоновые не-GUI программы `fast()` скрывает; чтобы показать их, выставьте `include_background = true`. `include_stats` для списка правил не нужен: первый снимок со статистикой ждёт около 100 мс ради базовой линии CPU.
-
-Параллельный PR добавляет пресет `SnapshotOptions::picker()`. В этой ветке метода нет, флаги задаются явно.
+`SnapshotOptions::fast()` — тот же список GUI, но `include_processes: false` и системные группы остаются. `pids` и представительский `exe_path` заполнены, путей хелперов нет, и в матчеры попадёт только основной exe. Фоновые не-GUI программы оба пресета скрывают; чтобы показать их, выставьте `include_background = true`. `include_stats` для списка правил не нужен: первый снимок со статистикой ждёт около 100 мс ради базовой линии CPU.
 
 ## 4. Клик по приложению
 
@@ -82,7 +77,7 @@ let json = serde_json::to_string_pretty(&rule).expect("RuleSpec serializes");
 
 `durable_id` равен `group.id` — его кладут в конфиг клиента. `display_name` равен `group.name` — его показывают в UI. `schema_version` равен `1`; другое значение клиент не должен читать как эту форму. `include_future_members` для `RuleScope::App` равен `true`: когда позже появится снимок с тем же `id`, правило собирают заново и подменяют матчеры. Библиотека сохранённый JSON сама не переписывает.
 
-`RuleScope::ProcessTree` и `RuleScope::Exact` тоже можно записать уже сейчас. Они ставят `include_future_members` в `false` и сохраняются в поле `scope`. На состав снимка они не влияют: группировку по-прежнему делает текущий алгоритм.
+`RuleScope` только помечает сохранённое правило и не перегруппировывает снимок. Состав группы задаёт `SnapshotOptions.grouping`: `App` (по умолчанию), `ProcessTree` или `Exact`. `RuleScope::ProcessTree` и `RuleScope::Exact` ставят `include_future_members` в `false`. Для правила на одну сессию сначала снимите процессы в `ProcessTree` или `Exact`, затем передайте тот же смысл в `rule_spec_from_group`.
 
 Порядок `matchers`:
 
@@ -122,28 +117,29 @@ fn core_process_rules(matchers: &[procs_core::ProcessMatcher]) -> Vec<String> {
 
 ## 5. Клик по одному PID
 
-Клик по приложению не требует обхода PPID. `group.pids` уже содержит всех членов группы, включая хелперы, которые не являются прямыми детьми окна.
+Клик по приложению в режиме `App` не требует обхода PPID. `group.pids` уже содержит всех членов группы, включая хелперы, которые не являются прямыми детьми окна.
 
-Дерево по PPID сейчас строится только в GUI-демо (`examples/demo`). Библиотечного `process_tree` в этой ветке нет. Он придёт со следующим PR; до этого вызывать такой метод нельзя.
-
-Пока метода нет, точечное правило собирается из группы одного процесса и `RuleScope::Exact`. `include_future_members` будет `false`. Функция ниже — код клиента, не метод библиотеки. Ей нужен снимок с `include_processes: true`: без `processes` в группе есть только список PID и представительский exe.
+Дерево по PPID отдаёт `process_tree(root_pid)`: полный снимок в режиме `Exact` и узел с потомками, дети отсортированы по PID. Группу одного дерева или одного PID берут из снимка, а не собирают вручную:
 
 ```rust
-fn rule_for_one_pid(group: &procs_core::AppGroup, pid: u32) -> Option<procs_core::RuleSpec> {
-    let process = group.processes.iter().find(|process| process.pid == pid)?;
-    let mut one = group.clone();
-    one.id = format!("pid:{pid}");
-    one.name = process.name.clone();
-    one.exe_path.clone_from(&process.exe_path);
-    one.pids = vec![pid];
-    one.processes = vec![process.clone()];
-    Some(procs_core::rule_spec_from_group(&one, procs_core::RuleScope::Exact))
-}
+let mut tree_options = SnapshotOptions::full();
+tree_options.grouping = procs_core::GroupingMode::ProcessTree;
+let session = monitor
+    .group_for_pid(pid, tree_options)?
+    .expect("pid is in the snapshot");
+let rule = rule_spec_from_group(&session, RuleScope::ProcessTree);
+
+let mut one_options = SnapshotOptions::full();
+one_options.grouping = procs_core::GroupingMode::Exact;
+let one = monitor
+    .group_for_pid(pid, one_options)?
+    .expect("pid is in the snapshot");
+let exact = rule_spec_from_group(&one, RuleScope::Exact);
 ```
 
-`process_details(pid)` читает один процесс и не возвращает ни `AppGroup`, ни `RuleSpec`. Собрать группу из его полей клиент может сам.
+`include_future_members` у этих правил `false`. `id` группы в `ProcessTree` — `pidtree:{pid}:{started_at_ms}`, в `Exact` — `pid:{pid}`, а не путь exe.
 
-`RuleScope::Exact` помечает правило и не выкидывает чужие пути из переданной группы. Если передать слипшуюся группу целиком, матчеры опишут всю группу. Ограничение одинаковых бинарников — в разделе 9.
+`process_details(pid)` читает один процесс и не возвращает ни `AppGroup`, ни `RuleSpec`. `RuleScope::Exact`, переданный вместе с группой режима `App`, не выкидывает чужие пути: матчеры опишут всю переданную группу. Ограничение одинаковых бинарников — в разделе 9.
 
 ## 6. Обновления
 
@@ -170,9 +166,9 @@ if let Some(key) = icon_key.as_deref() {
 
 ## 7. Платформы
 
-Сбор процессов реализован на Linux и Windows.
+Сбор процессов реализован на Linux, Windows и macOS. На остальных ОС `snapshot` и `process_details` возвращают `ProcsError::Platform`.
 
-На macOS `snapshot` и `process_details` в этой ветке возвращают `ProcsError::Platform` (провайдера ещё нет; то же сообщение получает любая ОС кроме Linux и Windows). Контракт правила macOS уже принимает: у `PlatformMeta::Macos` есть `bundle_id`, а `rule_spec_from_group` кладёт его в матчер `BundleId`. Провайдер из соседнего PR сможет заполнить это поле без смены `RuleSpec`. Собрать правило из вручную заполненной группы с `PlatformMeta::Macos` можно на любой ОС; живой снимок macOS эта ветка не отдаёт.
+На macOS идентичность — bundle id внешнего `.app`. Вложенные helper получают тот же id. Оболочка и интерпретатор остаются отдельной группой и не наследуют bundle id. `Info.plist` читается как XML; бинарный plist не разбирается. Ключ иконки `macos:bundle:{id}` выдаётся, пиксели `.icns` пока `Ok(None)`. Системные вызовы провайдера на Linux не исполняются. `rule_spec_from_group` кладёт `bundle_id` в матчер `BundleId`.
 
 Идентичность в матчерах:
 
@@ -191,12 +187,7 @@ use procs_core::{rule_spec_from_group, ProcsMonitor, RuleScope, SnapshotOptions}
 
 fn main() -> procs_core::Result<()> {
     let mut monitor = ProcsMonitor::new();
-    // fast() не кладёт процессы в группу. Правилу нужны пути хелперов.
-    let mut options = SnapshotOptions::fast();
-    options.include_processes = true;
-    options.include_system = false;
-
-    let snapshot = monitor.snapshot(options)?;
+    let snapshot = monitor.snapshot(SnapshotOptions::picker())?;
     let group = snapshot
         .apps
         .iter()
@@ -223,10 +214,8 @@ fn main() -> procs_core::Result<()> {
 
 ## 9. Ограничения
 
-Текущая группировка без desktop id, Flatpak id, AUMID или bundle id склеивает независимые процессы с одним и тем же исполняемым файлом. Все `/usr/bin/bash` оказываются в одной `AppGroup`, и её `id` — сам путь `/usr/bin/bash`. Правило такой группы описывает бинарь, а не одну сессию.
+В режиме `App` процессы без desktop id, Flatpak id, AUMID или bundle id склеиваются по пути exe. Все `/usr/bin/bash` оказываются в одной `AppGroup`, и её `id` — сам путь `/usr/bin/bash`. Правило такой группы описывает бинарь, а не одну сессию.
 
-Для точечного правила на один PID соберите группу из этого процесса и передайте `RuleScope::Exact` (раздел 5). `include_future_members` будет `false`. Это не включает новый режим снимка.
-
-`GroupingMode::ProcessTree` из следующего PR как раз разделяет независимые деревья одного бинаря. В этой ветке типа нет: `SnapshotOptions` его не принимает, и вызов такого API не соберётся. `RuleScope::ProcessTree` — только метка сохранённого правила, она снимок не перегруппировывает.
+`GroupingMode::ProcessTree` разделяет независимые деревья: у каждой группы свой `id` вида `pidtree:{pid}:{started_at_ms}`. `GroupingMode::Exact` даёт одну группу на PID (`pid:{pid}`). Снимок с нужным режимом и `rule_spec_from_group` с тем же `RuleScope` — в разделе 5. `RuleScope` сам снимок не перегруппировывает.
 
 Даже точечная группа с одним `/usr/bin/bash` даёт `PROCESS-PATH,/usr/bin/bash` и `PROCESS-NAME,bash`. Ядро матчит путь и имя, не PID, поэтому два процесса с тем же exe для таких строк неразличимы. `Exact` фиксирует, что клиент не подхватывает будущих членов; он не превращает матчер в фильтр по одному PID.
