@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use procs_core::{
-    AppSnapshot, OwnerKind, ProcessChange, ProcessDetails, ProcessUpdate, ProcsMonitor,
-    SnapshotOptions,
+    AppSnapshot, GroupingMode, OwnerKind, ProcessChange, ProcessDetails, ProcessUpdate,
+    ProcsMonitor, SnapshotOptions,
 };
 use std::io::Write;
 use std::process::ExitCode;
@@ -30,6 +30,9 @@ enum Command {
         /// Hide groups owned exclusively by the system.
         #[arg(long)]
         hide_system: bool,
+        /// Grouping mode: `app`, `process_tree`, or `exact`.
+        #[arg(long, value_enum, default_value = "app")]
+        grouping: CliGrouping,
     },
     /// Print detailed information about one process.
     Details {
@@ -45,7 +48,31 @@ enum Command {
         hide_system: bool,
         #[arg(long)]
         json: bool,
+        /// Grouping mode: `app`, `process_tree`, or `exact`.
+        #[arg(long, value_enum, default_value = "app")]
+        grouping: CliGrouping,
     },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
+enum CliGrouping {
+    /// Desktop, Flatpak, AUMID, and executable-tree grouping.
+    App,
+    /// PPID tree anchored by pid, so identical shells stay separate.
+    ProcessTree,
+    /// One group per pid.
+    Exact,
+}
+
+impl From<CliGrouping> for GroupingMode {
+    fn from(value: CliGrouping) -> Self {
+        match value {
+            CliGrouping::App => Self::App,
+            CliGrouping::ProcessTree => Self::ProcessTree,
+            CliGrouping::Exact => Self::Exact,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -56,13 +83,15 @@ fn main() -> ExitCode {
             all,
             stats,
             hide_system,
-        } => run_list(json, all, stats, hide_system),
+            grouping,
+        } => run_list(json, all, stats, hide_system, grouping.into()),
         Command::Details { pid, json } => run_details(pid, json),
         Command::Watch {
             interval_ms,
             hide_system,
             json,
-        } => run_watch(interval_ms, hide_system, json),
+            grouping,
+        } => run_watch(interval_ms, hide_system, json, grouping.into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -73,7 +102,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_list(json: bool, all: bool, stats: bool, hide_system: bool) -> Result<(), String> {
+fn run_list(
+    json: bool,
+    all: bool,
+    stats: bool,
+    hide_system: bool,
+    grouping: GroupingMode,
+) -> Result<(), String> {
     let mut monitor = ProcsMonitor::new();
     let snapshot = monitor
         .snapshot(SnapshotOptions {
@@ -81,6 +116,7 @@ fn run_list(json: bool, all: bool, stats: bool, hide_system: bool) -> Result<(),
             include_processes: stats,
             include_stats: stats,
             include_system: !hide_system,
+            grouping,
         })
         .map_err(|error| error.to_string())?;
     if json {
@@ -103,9 +139,15 @@ fn run_details(pid: u32, json: bool) -> Result<(), String> {
     }
 }
 
-fn run_watch(interval_ms: u64, hide_system: bool, json: bool) -> Result<(), String> {
+fn run_watch(
+    interval_ms: u64,
+    hide_system: bool,
+    json: bool,
+    grouping: GroupingMode,
+) -> Result<(), String> {
     let options = SnapshotOptions {
         include_system: !hide_system,
+        grouping,
         ..SnapshotOptions::full()
     };
     let stream = ProcsMonitor::new().watch(options, Duration::from_millis(interval_ms));
@@ -249,5 +291,41 @@ fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Command};
+    use clap::Parser;
+    use procs_core::GroupingMode;
+
+    #[test]
+    fn list_grouping_defaults_to_app() {
+        let cli = Cli::try_parse_from(["procs", "list"]).unwrap();
+        let Command::List { grouping, .. } = cli.command else {
+            panic!("expected list");
+        };
+        assert_eq!(GroupingMode::from(grouping), GroupingMode::App);
+    }
+
+    #[test]
+    fn watch_accepts_process_tree_and_list_accepts_exact() {
+        let cli = Cli::try_parse_from(["procs", "watch", "--grouping", "process_tree"]).unwrap();
+        let Command::Watch { grouping, .. } = cli.command else {
+            panic!("expected watch");
+        };
+        assert_eq!(GroupingMode::from(grouping), GroupingMode::ProcessTree);
+
+        let cli = Cli::try_parse_from(["procs", "list", "--grouping", "exact"]).unwrap();
+        let Command::List { grouping, .. } = cli.command else {
+            panic!("expected list");
+        };
+        assert_eq!(GroupingMode::from(grouping), GroupingMode::Exact);
+    }
+
+    #[test]
+    fn rejects_unknown_grouping() {
+        assert!(Cli::try_parse_from(["procs", "list", "--grouping", "pid"]).is_err());
     }
 }
