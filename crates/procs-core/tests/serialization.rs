@@ -1,6 +1,6 @@
 use procs_core::{
-    AppGroup, AppSnapshot, IconData, LinuxAppMeta, MacosAppMeta, OsKind, PlatformMeta, ProcsError,
-    SnapshotOptions, WindowsAppMeta,
+    AppGroup, AppSnapshot, GroupingMode, IconData, LinuxAppMeta, MacosAppMeta, OsKind,
+    PlatformMeta, ProcsError, SnapshotOptions, WindowsAppMeta,
 };
 
 fn snapshot(platform: PlatformMeta, os: OsKind) -> AppSnapshot {
@@ -73,9 +73,31 @@ fn options_have_explicit_fast_and_full_modes() {
     assert!(!fast.include_processes);
     assert!(!fast.include_stats);
     assert!(fast.include_system);
+    assert_eq!(fast.grouping, GroupingMode::App);
     let full = SnapshotOptions::full();
     assert!(full.include_background);
     assert!(full.include_processes);
     assert!(full.include_stats);
     assert!(full.include_system);
+    assert_eq!(full.grouping, GroupingMode::App);
+    let picker = SnapshotOptions::picker();
+    assert!(!picker.include_background);
+    assert!(picker.include_processes);
+    assert!(!picker.include_stats);
+    assert!(!picker.include_system);
+    assert_eq!(picker.grouping, GroupingMode::App);
+}
+
+#[test]
+fn missing_grouping_deserializes_as_app() {
+    let options: SnapshotOptions = serde_json::from_str(
+        r#"{"include_background":false,"include_processes":true,"include_stats":false,"include_system":false}"#,
+    )
+    .unwrap();
+    assert_eq!(options, SnapshotOptions::picker());
+    let encoded = serde_json::to_string(&GroupingMode::ProcessTree).unwrap();
+    assert_eq!(encoded, "\"process_tree\"");
+    let round_trip: SnapshotOptions =
+        serde_json::from_str(&serde_json::to_string(&SnapshotOptions::fast()).unwrap()).unwrap();
+    assert_eq!(round_trip, SnapshotOptions::fast());
 }

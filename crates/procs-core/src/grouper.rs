@@ -1,8 +1,9 @@
 use crate::model::{
-    AppGroup, GroupStats, LinuxAppMeta, MacosAppMeta, OsKind, PlatformMeta, ProcessInfo,
-    WindowsAppMeta,
+    AppGroup, GroupStats, GroupingMode, LinuxAppMeta, MacosAppMeta, OsKind, PlatformMeta,
+    ProcessInfo, ProcessTreeNode, WindowsAppMeta,
 };
-use std::collections::{BTreeMap, HashMap};
+use crate::{ProcsError, Result};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -115,6 +116,7 @@ pub(crate) fn group_processes(
     os: OsKind,
     include_processes: bool,
     include_stats: bool,
+    mode: GroupingMode,
 ) -> Vec<AppGroup> {
     let by_pid: HashMap<u32, usize> = entries
         .iter()
@@ -125,15 +127,19 @@ pub(crate) fn group_processes(
     let linux_maps = LinuxDesktopMaps::from_entries(&entries, os);
 
     for (index, entry) in entries.iter().enumerate() {
-        let key = match os {
-            OsKind::Linux => linux_group_key(&entries, &by_pid, index, entry, &linux_maps),
-            OsKind::Windows => entry
-                .app_user_model_id
-                .as_deref()
-                .filter(|id| !id.is_empty())
-                .map(|id| format!("aumid:{}", id.to_lowercase()))
-                .unwrap_or_else(|| fallback_key(&entries, &by_pid, index, os)),
-            OsKind::Macos => macos_group_key(&entries, &by_pid, index, entry, os),
+        let key = match mode {
+            GroupingMode::Exact => format!("pid:{}", entry.process.pid),
+            GroupingMode::ProcessTree => process_tree_key(&entries, &by_pid, index, os),
+            GroupingMode::App => match os {
+                OsKind::Linux => linux_group_key(&entries, &by_pid, index, entry, &linux_maps),
+                OsKind::Windows => entry
+                    .app_user_model_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .map(|id| format!("aumid:{}", id.to_lowercase()))
+                    .unwrap_or_else(|| fallback_key(&entries, &by_pid, index, os)),
+                OsKind::Macos => macos_group_key(&entries, &by_pid, index, entry, os),
+            },
         };
         grouped.entry(key).or_default().push(entry.clone());
     }
@@ -164,7 +170,12 @@ pub(crate) fn group_processes(
                     .clone()
                     .or_else(|| group.iter().find_map(|entry| entry.icon_key.clone()))
             };
-            let id = stable_id(representative, &key, os);
+            // App keeps a durable identity. Tree and exact groups must not share that
+            // identity, or two bash processes split by pid still look like one app.
+            let id = match mode {
+                GroupingMode::App => stable_id(representative, &key, os),
+                GroupingMode::ProcessTree | GroupingMode::Exact => key.clone(),
+            };
             let mut pids: Vec<u32> = group.iter().map(|entry| entry.process.pid).collect();
             pids.sort_unstable();
             let stats = include_stats.then(|| GroupStats {
@@ -246,6 +257,85 @@ fn macos_group_key(
         .filter(|id| !id.is_empty())
         .map(|id| format!("bundle:{id}"))
         .unwrap_or_else(|| fallback_key(entries, by_pid, index, os))
+}
+
+fn process_tree_key(
+    entries: &[ProcessEntry],
+    by_pid: &HashMap<u32, usize>,
+    index: usize,
+    os: OsKind,
+) -> String {
+    // The anchor is a pid, not an executable path: identical shells must not merge.
+    let mut root = index;
+    let mut current = index;
+    let mut seen = HashSet::new();
+    seen.insert(index);
+    for _ in 0..entries.len() {
+        let child_pid = entries[current].process.pid;
+        let Some(parent_pid) = entries[current].process.ppid else {
+            break;
+        };
+        if parent_pid == child_pid {
+            break;
+        }
+        let Some(&parent_index) = by_pid.get(&parent_pid) else {
+            break;
+        };
+        if parent_index == current || !seen.insert(parent_index) {
+            break;
+        }
+        let parent = &entries[parent_index];
+        let child = &entries[current];
+        if !creation_order_valid(parent, child) {
+            break;
+        }
+        let parent_exe = parent.process.exe_path.as_deref();
+        if is_shell_or_terminal_exe(parent_exe) || is_windows_launcher_exe(parent_exe) {
+            break;
+        }
+        if !tree_identity_continues(parent, child, os) {
+            break;
+        }
+        root = parent_index;
+        current = parent_index;
+    }
+    let anchor = &entries[root];
+    format!(
+        "pidtree:{}:{}",
+        anchor.process.pid,
+        anchor.started_at_ms.unwrap_or(0)
+    )
+}
+
+fn tree_identity_continues(parent: &ProcessEntry, child: &ProcessEntry, os: OsKind) -> bool {
+    let parent_exe = normalized_exe(parent.process.exe_path.as_deref(), os);
+    let child_exe = normalized_exe(child.process.exe_path.as_deref(), os);
+    if parent_exe.is_some() && parent_exe == child_exe {
+        return true;
+    }
+    if same_present_id(parent.desktop_id.as_deref(), child.desktop_id.as_deref())
+        || same_present_id(parent.flatpak_id.as_deref(), child.flatpak_id.as_deref())
+        || same_present_id(
+            parent.app_user_model_id.as_deref(),
+            child.app_user_model_id.as_deref(),
+        )
+        || same_present_id(parent.bundle_id.as_deref(), child.bundle_id.as_deref())
+    {
+        return true;
+    }
+    if child.is_gui {
+        return false;
+    }
+    let child_dir = windows_install_dir(child.process.exe_path.as_deref());
+    let parent_dir = windows_install_dir(parent.process.exe_path.as_deref());
+    child_dir.is_some() && child_dir == parent_dir
+}
+
+fn same_present_id(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) if !left.is_empty() => left == right,
+        _ => false,
+    }
 }
 
 fn linux_group_key(
@@ -779,6 +869,57 @@ fn group_owner(group: &[ProcessEntry]) -> crate::OwnerKind {
     )
 }
 
+pub(crate) fn build_process_tree(processes: &[ProcessInfo], root: u32) -> Result<ProcessTreeNode> {
+    let mut by_pid = HashMap::with_capacity(processes.len());
+    for process in processes {
+        by_pid.insert(process.pid, process);
+    }
+    if !by_pid.contains_key(&root) {
+        return Err(ProcsError::Platform(format!("process {root} not found")));
+    }
+
+    let mut children_of: HashMap<u32, Vec<u32>> = HashMap::new();
+    for process in processes {
+        let Some(parent) = process.ppid else {
+            continue;
+        };
+        if parent == process.pid || !by_pid.contains_key(&parent) {
+            continue;
+        }
+        children_of.entry(parent).or_default().push(process.pid);
+    }
+    for children in children_of.values_mut() {
+        children.sort_unstable();
+        children.dedup();
+    }
+
+    let mut seen = HashSet::new();
+    descend(&by_pid, &children_of, &mut seen, root, processes.len())
+        .ok_or_else(|| ProcsError::Platform(format!("process {root} not found")))
+}
+
+fn descend<'a>(
+    by_pid: &HashMap<u32, &'a ProcessInfo>,
+    children_of: &HashMap<u32, Vec<u32>>,
+    seen: &mut HashSet<u32>,
+    pid: u32,
+    depth_left: usize,
+) -> Option<ProcessTreeNode> {
+    if depth_left == 0 || !seen.insert(pid) {
+        return None;
+    }
+    let process = (*by_pid.get(&pid)?).clone();
+    let mut children = Vec::new();
+    if let Some(child_pids) = children_of.get(&pid) {
+        for child_pid in child_pids {
+            if let Some(child) = descend(by_pid, children_of, seen, *child_pid, depth_left - 1) {
+                children.push(child);
+            }
+        }
+    }
+    Some(ProcessTreeNode { process, children })
+}
+
 fn display_name(process: &ProcessInfo) -> String {
     process
         .exe_path
@@ -815,7 +956,7 @@ mod tests {
             entries.push(entry);
         }
 
-        let apps = group_processes(entries, OsKind::Linux, true, true);
+        let apps = group_processes(entries, OsKind::Linux, true, true, GroupingMode::App);
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "Chromium");
         assert_eq!(apps[0].id, "chromium");
@@ -834,7 +975,13 @@ mod tests {
         let child = ProcessEntry::bare(21, Some(20), "firefox", "/usr/lib/firefox/firefox");
         let other = ProcessEntry::bare(22, Some(1), "firefox", "/usr/lib/firefox/firefox");
 
-        let apps = group_processes(vec![parent, child, other], OsKind::Linux, false, false);
+        let apps = group_processes(
+            vec![parent, child, other],
+            OsKind::Linux,
+            false,
+            false,
+            GroupingMode::App,
+        );
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].pids, vec![20, 21, 22]);
         assert!(apps[0].is_gui);
@@ -849,7 +996,13 @@ mod tests {
         let mut pulse = ProcessEntry::bare(51, Some(1), "pipewire-pulse", "/usr/bin/pipewire");
         pulse.cgroup_unit = Some("pipewire-pulse.service".to_owned());
 
-        let apps = group_processes(vec![pipewire, pulse], OsKind::Linux, false, false);
+        let apps = group_processes(
+            vec![pipewire, pulse],
+            OsKind::Linux,
+            false,
+            false,
+            GroupingMode::App,
+        );
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].pids, vec![50, 51]);
     }
@@ -873,6 +1026,7 @@ mod tests {
             OsKind::Linux,
             false,
             false,
+            GroupingMode::App,
         );
         assert_eq!(apps.len(), 2);
         let terminal = apps.iter().find(|app| app.name == "Alacritty").unwrap();
@@ -892,7 +1046,13 @@ mod tests {
         let mut python = ProcessEntry::bare(61, Some(60), "python3", "/usr/bin/python3");
         python.cgroup_unit = Some("app-kitty-60.scope".to_owned());
 
-        let apps = group_processes(vec![terminal, python], OsKind::Linux, false, false);
+        let apps = group_processes(
+            vec![terminal, python],
+            OsKind::Linux,
+            false,
+            false,
+            GroupingMode::App,
+        );
         assert_eq!(apps.len(), 2);
         assert!(apps.iter().any(|app| app.pids == vec![60] && app.is_gui));
         assert!(apps.iter().any(|app| app.pids == vec![61] && !app.is_gui));
@@ -910,7 +1070,13 @@ mod tests {
         let mut crashpad = ProcessEntry::bare(42, Some(1), "crashpad", "/opt/chrome/crashpad");
         crashpad.cgroup_unit = Some("app-terminal-10.scope".to_owned());
 
-        let apps = group_processes(vec![root, renderer, crashpad], OsKind::Linux, false, false);
+        let apps = group_processes(
+            vec![root, renderer, crashpad],
+            OsKind::Linux,
+            false,
+            false,
+            GroupingMode::App,
+        );
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].name, "Chrome");
         assert_eq!(apps[0].pids, vec![40, 41, 42]);
@@ -927,7 +1093,13 @@ mod tests {
         telegram.flatpak_id = Some("org.telegram.desktop".to_owned());
         telegram.icon_key = Some("linux:icon:org.telegram.desktop".to_owned());
 
-        let apps = group_processes(vec![bwrap, telegram], OsKind::Linux, false, false);
+        let apps = group_processes(
+            vec![bwrap, telegram],
+            OsKind::Linux,
+            false,
+            false,
+            GroupingMode::App,
+        );
         assert_eq!(apps.len(), 1);
         assert_eq!(apps[0].exe_path, Some(PathBuf::from("/app/bin/Telegram")));
         assert_eq!(apps[0].name, "Telegram");
@@ -951,7 +1123,13 @@ mod tests {
         browser.desktop_id = Some("ru.yandex.Browser.desktop".to_owned());
         browser.icon_key = Some("linux:icon:ru.yandex.Browser".to_owned());
 
-        let apps = group_processes(vec![helper, browser], OsKind::Linux, false, false);
+        let apps = group_processes(
+            vec![helper, browser],
+            OsKind::Linux,
+            false,
+            false,
+            GroupingMode::App,
+        );
         assert_eq!(apps.len(), 1);
         assert_eq!(
             apps[0].exe_path,
@@ -986,6 +1164,7 @@ mod tests {
             OsKind::Windows,
             false,
             false,
+            GroupingMode::App,
         );
         assert_eq!(apps.len(), 3);
     }
@@ -1004,7 +1183,13 @@ mod tests {
         );
         child.started_at_ms = Some(1000);
 
-        let apps = group_processes(vec![parent, child], OsKind::Windows, false, false);
+        let apps = group_processes(
+            vec![parent, child],
+            OsKind::Windows,
+            false,
+            false,
+            GroupingMode::App,
+        );
         assert_eq!(apps.len(), 2);
     }
 
@@ -1053,6 +1238,7 @@ mod tests {
             OsKind::Windows,
             true,
             false,
+            GroupingMode::App,
         );
         assert_eq!(apps.len(), 2);
         let edge = apps
@@ -1104,6 +1290,7 @@ mod tests {
             OsKind::Macos,
             true,
             false,
+            GroupingMode::App,
         );
         assert_eq!(apps.len(), 3);
         let chrome = apps
@@ -1145,7 +1332,13 @@ mod tests {
         );
         python.bundle_id = Some("com.google.Chrome".to_owned());
 
-        let apps = group_processes(vec![chrome, python], OsKind::Macos, false, false);
+        let apps = group_processes(
+            vec![chrome, python],
+            OsKind::Macos,
+            false,
+            false,
+            GroupingMode::App,
+        );
         assert_eq!(apps.len(), 2);
         assert!(apps
             .iter()
@@ -1156,5 +1349,318 @@ mod tests {
             PlatformMeta::Macos(meta) => assert!(meta.bundle_id.is_none()),
             other => panic!("unexpected platform: {other:?}"),
         }
+    }
+
+    #[test]
+    fn macos_process_tree_keeps_helpers_that_share_a_bundle_id() {
+        let mut chrome = ProcessEntry::bare(
+            100,
+            Some(1),
+            "Google Chrome",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        );
+        chrome.is_gui = true;
+        chrome.bundle_id = Some("com.google.Chrome".to_owned());
+        chrome.started_at_ms = Some(1_000);
+        let mut helper = ProcessEntry::bare(
+            101,
+            Some(100),
+            "Google Chrome Helper",
+            "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper",
+        );
+        helper.bundle_id = Some("com.google.Chrome".to_owned());
+        helper.started_at_ms = Some(2_000);
+
+        let apps = group_processes(
+            vec![chrome, helper],
+            OsKind::Macos,
+            false,
+            false,
+            GroupingMode::ProcessTree,
+        );
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].pids, vec![100, 101]);
+        assert!(apps[0].id.starts_with("pidtree:"));
+    }
+
+    fn info(pid: u32, ppid: Option<u32>) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            ppid,
+            name: format!("p{pid}"),
+            exe_path: None,
+            cmdline: Vec::new(),
+            owner: crate::ProcessOwner::default(),
+            stats: None,
+        }
+    }
+
+    fn chrome_like_entries() -> Vec<ProcessEntry> {
+        let mut parent = ProcessEntry::bare(
+            30,
+            Some(1),
+            "chrome.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        );
+        parent.is_gui = true;
+        parent.started_at_ms = Some(1_000);
+        let mut child = ProcessEntry::bare(
+            31,
+            Some(30),
+            "chrome.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        );
+        child.started_at_ms = Some(2_000);
+        let mut helper = ProcessEntry::bare(
+            32,
+            Some(31),
+            "helper.exe",
+            r"C:\Program Files\Google\Chrome\Application\helper.exe",
+        );
+        helper.started_at_ms = Some(3_000);
+        let mut unrelated = ProcessEntry::bare(40, Some(1), "other.exe", r"C:\Tools\other.exe");
+        unrelated.started_at_ms = Some(4_000);
+        vec![parent, child, helper, unrelated]
+    }
+
+    #[test]
+    fn process_tree_keeps_independent_bash_apart_while_app_merges_them() {
+        let entries = vec![
+            ProcessEntry::bare(10, Some(1), "bash", "/usr/bin/bash"),
+            ProcessEntry::bare(20, Some(1), "bash", "/usr/bin/bash"),
+        ];
+        let app = group_processes(
+            entries.clone(),
+            OsKind::Linux,
+            false,
+            false,
+            GroupingMode::App,
+        );
+        assert_eq!(app.len(), 1, "app mode still merges identical exe paths");
+        assert_eq!(app[0].pids, vec![10, 20]);
+
+        let tree = group_processes(
+            entries,
+            OsKind::Linux,
+            false,
+            false,
+            GroupingMode::ProcessTree,
+        );
+        assert_eq!(tree.len(), 2);
+        assert!(tree.iter().any(|group| group.pids == vec![10]));
+        assert!(tree.iter().any(|group| group.pids == vec![20]));
+        assert_ne!(tree[0].id, tree[1].id);
+        assert!(tree.iter().all(|group| group.id.starts_with("pidtree:")));
+    }
+
+    #[test]
+    fn process_tree_groups_chrome_helper_chain_and_leaves_unrelated_process() {
+        let apps = group_processes(
+            chrome_like_entries(),
+            OsKind::Windows,
+            true,
+            false,
+            GroupingMode::ProcessTree,
+        );
+        assert_eq!(apps.len(), 2);
+        let chrome = apps.iter().find(|app| app.pids.contains(&30)).unwrap();
+        assert_eq!(chrome.pids, vec![30, 31, 32]);
+        assert!(apps.iter().any(|app| app.pids == vec![40]));
+    }
+
+    #[test]
+    fn exact_grouping_puts_each_chrome_pid_in_its_own_group() {
+        let apps = group_processes(
+            chrome_like_entries(),
+            OsKind::Windows,
+            false,
+            false,
+            GroupingMode::Exact,
+        );
+        assert_eq!(apps.len(), 4);
+        assert!(apps.iter().all(|app| app.pids.len() == 1));
+        let mut ids = apps.iter().map(|app| app.id.as_str()).collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["pid:30", "pid:31", "pid:32", "pid:40"]);
+        let mut pids = apps
+            .iter()
+            .flat_map(|app| app.pids.iter().copied())
+            .collect::<Vec<_>>();
+        pids.sort_unstable();
+        assert_eq!(pids, vec![30, 31, 32, 40]);
+    }
+
+    #[test]
+    fn process_tree_does_not_pull_a_different_exe_under_a_shell() {
+        let mut shell = ProcessEntry::bare(10, Some(1), "bash", "/usr/bin/bash");
+        shell.desktop_id = Some("org.example.Shell.desktop".to_owned());
+        shell.started_at_ms = Some(1_000);
+        let mut child = ProcessEntry::bare(11, Some(10), "tool", "/opt/tool/tool");
+        child.desktop_id = Some("org.example.Shell.desktop".to_owned());
+        child.started_at_ms = Some(2_000);
+
+        let apps = group_processes(
+            vec![shell, child],
+            OsKind::Linux,
+            false,
+            false,
+            GroupingMode::ProcessTree,
+        );
+        assert_eq!(apps.len(), 2);
+        assert!(apps.iter().any(|app| app.pids == vec![10]));
+        assert!(apps.iter().any(|app| app.pids == vec![11]));
+    }
+
+    #[test]
+    fn process_tree_follows_shared_desktop_id_across_executables() {
+        let mut parent = ProcessEntry::bare(30, Some(1), "chrome", "/usr/lib/chrome/chrome");
+        parent.desktop_id = Some("google-chrome.desktop".to_owned());
+        parent.is_gui = true;
+        parent.started_at_ms = Some(1_000);
+        let mut helper =
+            ProcessEntry::bare(31, Some(30), "crashpad", "/opt/chrome-helper/crashpad");
+        helper.desktop_id = Some("google-chrome.desktop".to_owned());
+        helper.started_at_ms = Some(2_000);
+
+        let apps = group_processes(
+            vec![parent, helper],
+            OsKind::Linux,
+            false,
+            false,
+            GroupingMode::ProcessTree,
+        );
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].pids, vec![30, 31]);
+    }
+
+    #[test]
+    fn process_tree_follows_shared_flatpak_id_across_executables() {
+        let mut parent = ProcessEntry::bare(30, Some(1), "bwrap", "/usr/bin/bwrap");
+        parent.flatpak_id = Some("org.telegram.desktop".to_owned());
+        parent.started_at_ms = Some(1_000);
+        let mut child = ProcessEntry::bare(31, Some(30), "telegram", "/app/bin/telegram");
+        child.flatpak_id = Some("org.telegram.desktop".to_owned());
+        child.is_gui = true;
+        child.started_at_ms = Some(2_000);
+
+        let apps = group_processes(
+            vec![parent, child],
+            OsKind::Linux,
+            false,
+            false,
+            GroupingMode::ProcessTree,
+        );
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].pids, vec![30, 31]);
+    }
+
+    #[test]
+    fn process_tree_stops_when_child_started_before_parent() {
+        let mut parent = ProcessEntry::bare(30, Some(1), "app", "/opt/app/app");
+        parent.started_at_ms = Some(5_000);
+        let mut child = ProcessEntry::bare(31, Some(30), "app", "/opt/app/app");
+        child.started_at_ms = Some(1_000);
+
+        let apps = group_processes(
+            vec![parent, child],
+            OsKind::Linux,
+            false,
+            false,
+            GroupingMode::ProcessTree,
+        );
+        assert_eq!(apps.len(), 2);
+        assert!(apps.iter().any(|app| app.pids == vec![30]));
+        assert!(apps.iter().any(|app| app.pids == vec![31]));
+    }
+
+    #[test]
+    fn process_tree_stops_at_a_windows_launcher() {
+        let mut explorer =
+            ProcessEntry::bare(10, Some(1), "explorer.exe", r"C:\Windows\explorer.exe");
+        explorer.app_user_model_id = Some("Microsoft.Windows.Explorer".to_owned());
+        explorer.is_gui = true;
+        explorer.started_at_ms = Some(1_000);
+        let mut app = ProcessEntry::bare(11, Some(10), "app.exe", r"C:\Program Files\App\app.exe");
+        app.app_user_model_id = Some("Microsoft.Windows.Explorer".to_owned());
+        app.is_gui = true;
+        app.started_at_ms = Some(2_000);
+
+        let apps = group_processes(
+            vec![explorer, app],
+            OsKind::Windows,
+            false,
+            false,
+            GroupingMode::ProcessTree,
+        );
+        assert_eq!(apps.len(), 2);
+        assert!(apps.iter().any(|group| group.pids == vec![11]));
+    }
+
+    #[test]
+    fn process_tree_follows_shared_aumid_when_parent_is_not_a_launcher() {
+        let mut parent =
+            ProcessEntry::bare(10, Some(1), "app.exe", r"C:\Program Files\App\app.exe");
+        parent.app_user_model_id = Some("Contoso.App".to_owned());
+        parent.started_at_ms = Some(1_000);
+        let mut child = ProcessEntry::bare(11, Some(10), "helper.exe", r"D:\Helpers\helper.exe");
+        child.app_user_model_id = Some("Contoso.App".to_owned());
+        child.is_gui = true;
+        child.started_at_ms = Some(2_000);
+
+        let apps = group_processes(
+            vec![parent, child],
+            OsKind::Windows,
+            false,
+            false,
+            GroupingMode::ProcessTree,
+        );
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].pids, vec![10, 11]);
+    }
+
+    #[test]
+    fn build_process_tree_includes_descendants_sorted_by_pid() {
+        let processes = vec![
+            info(1, None),
+            info(5, Some(1)),
+            info(3, Some(1)),
+            info(4, Some(3)),
+            info(9, Some(99)),
+        ];
+        let tree = build_process_tree(&processes, 1).unwrap();
+        assert_eq!(tree.process.pid, 1);
+        assert_eq!(
+            tree.children
+                .iter()
+                .map(|node| node.process.pid)
+                .collect::<Vec<_>>(),
+            vec![3, 5]
+        );
+        assert_eq!(tree.children[0].children[0].process.pid, 4);
+        assert!(tree.children[1].children.is_empty());
+
+        let missing_parent = build_process_tree(&processes, 9).unwrap();
+        assert_eq!(missing_parent.process.pid, 9);
+        assert!(missing_parent.children.is_empty());
+    }
+
+    #[test]
+    fn build_process_tree_cuts_cycles_and_rejects_unknown_pids() {
+        let cycled = vec![info(1, Some(2)), info(2, Some(1))];
+        let tree = build_process_tree(&cycled, 1).unwrap();
+        assert_eq!(tree.process.pid, 1);
+        assert_eq!(tree.children.len(), 1);
+        assert_eq!(tree.children[0].process.pid, 2);
+        assert!(tree.children[0].children.is_empty());
+
+        let self_parent = vec![info(7, Some(7))];
+        let tree = build_process_tree(&self_parent, 7).unwrap();
+        assert_eq!(tree.process.pid, 7);
+        assert!(tree.children.is_empty());
+
+        assert_eq!(
+            build_process_tree(&cycled, 9).unwrap_err(),
+            crate::ProcsError::Platform("process 9 not found".to_owned())
+        );
     }
 }

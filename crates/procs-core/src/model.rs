@@ -188,12 +188,23 @@ pub struct WindowsAppMeta {
     pub is_uwp: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupingMode {
+    #[default]
+    App,
+    ProcessTree,
+    Exact,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotOptions {
     pub include_background: bool,
     pub include_processes: bool,
     pub include_stats: bool,
     pub include_system: bool,
+    #[serde(default)]
+    pub grouping: GroupingMode,
 }
 
 impl SnapshotOptions {
@@ -203,6 +214,7 @@ impl SnapshotOptions {
             include_processes: false,
             include_stats: false,
             include_system: true,
+            grouping: GroupingMode::App,
         }
     }
 
@@ -212,6 +224,18 @@ impl SnapshotOptions {
             include_processes: true,
             include_stats: true,
             include_system: true,
+            grouping: GroupingMode::App,
+        }
+    }
+
+    /// Application picker: GUI groups, with member processes, without telemetry or system groups.
+    pub const fn picker() -> Self {
+        Self {
+            include_background: false,
+            include_processes: true,
+            include_stats: false,
+            include_system: false,
+            grouping: GroupingMode::App,
         }
     }
 }
@@ -220,6 +244,22 @@ impl Default for SnapshotOptions {
     fn default() -> Self {
         Self::fast()
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindQuery {
+    pub text: Option<String>,
+    pub pid: Option<u32>,
+    pub desktop_id: Option<String>,
+    pub flatpak_id: Option<String>,
+    pub app_user_model_id: Option<String>,
+    pub bundle_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcessTreeNode {
+    pub process: ProcessInfo,
+    pub children: Vec<ProcessTreeNode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

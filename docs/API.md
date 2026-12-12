@@ -21,6 +21,9 @@ impl ProcsMonitor {
     pub fn new() -> Self;
     pub fn icon_loader(&self) -> IconLoader;
     pub fn snapshot(&mut self, options: SnapshotOptions) -> Result<AppSnapshot>;
+    pub fn group_for_pid(&mut self, pid: u32, options: SnapshotOptions) -> Result<Option<AppGroup>>;
+    pub fn find(&mut self, query: &FindQuery, options: SnapshotOptions) -> Result<Vec<AppGroup>>;
+    pub fn process_tree(&mut self, root_pid: u32) -> Result<ProcessTreeNode>;
     pub fn process_details(&mut self, pid: u32) -> Result<ProcessDetails>;
     #[cfg(feature = "control")]
     pub fn terminate_process(&mut self, pid: u32) -> Result<()>;
@@ -42,17 +45,80 @@ pub struct SnapshotOptions {
     pub include_processes: bool,
     pub include_stats: bool,
     pub include_system: bool,
+    pub grouping: GroupingMode,
 }
 ```
 
-- `SnapshotOptions::fast()` и `Default`: только GUI-приложения, без детализации процессов и телеметрии. Это режим Split Tunneling.
-- `SnapshotOptions::full()` включает все параметры. Это режим Task Manager.
+- `SnapshotOptions::fast()` и `Default`: только GUI-приложения, без детализации процессов и телеметрии, группировка `App`. Это режим Split Tunneling.
+- `SnapshotOptions::full()` включает фоновые процессы, детализацию, телеметрию и системные группы; группировка тоже `App`. Это режим Task Manager.
+- `SnapshotOptions::picker()` и поле `grouping` описаны в разделе «Режимы группировки и поиск».
 - `include_system = false` удаляет группы с `owner == OwnerKind::System`. Группы `Mixed` сохраняются, поскольку содержат пользовательские процессы; `Unknown` тоже сохраняется. Это не то же самое, что `include_background`: фоновый процесс может принадлежать текущему пользователю, а GUI-процесс — системе.
 - `include_background = false` удаляет группы, в которых ни один процесс не признан GUI. Дочерние фоновые процессы GUI-группы сохраняются.
 - `include_processes = false` возвращает пустой `processes`, но всегда заполняет `pids`.
 - `include_stats = false` возвращает `stats = None` у групп и процессов. При включении первый вызов занимает около 100 мс для получения начальной CPU-дельты. Для новых процессов без предыдущего замера CPU равен нулю.
 
 `GroupStats.cpu_usage_percent` — сумма CPU процессов группы; `memory_rss_bytes` — сумма RSS/Working Set; `process_count` совпадает с `pids.len()`. `ProcessStats` содержит соответствующие значения одного процесса.
+
+## Режимы группировки и поиск
+
+`SnapshotOptions.grouping` выбирает, как процессы складываются в `AppGroup`. В JSON значения — `app`, `process_tree` и `exact`. Если поля `grouping` в JSON нет, serde подставляет `app` (`GroupingMode::default()`, это `App`). `fast()`, `full()`, `picker()` и `SnapshotOptions::default()` тоже ставят `App`.
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupingMode {
+    #[default]
+    App,
+    ProcessTree,
+    Exact,
+}
+```
+
+- **App** — текущая группировка приложений (строка «Группировка» в таблице платформ ниже). На Linux это desktop ID, Flatpak, графический scope и затем общий нормализованный путь exe; на Windows — AUMID, затем дерево установщика. На macOS — bundle id внешнего `.app`; оболочка и интерпретатор в эту группу не входят. Ключ fallback строится из пути, поэтому независимые процессы с одним exe и без desktop/bundle id сливаются: два `bash` с `/usr/bin/bash` и разными PID, у обоих `ppid == Some(1)` и без общего desktop ID, попадают в одну группу.
+- **ProcessTree** — ключ `pidtree:{pid}:{started_at_ms}` корня цепочки PPID, а не путь exe. Подъём к родителю идёт, только пока родитель есть в снимке и не совпадает с самим процессом, порядок создания не нарушен (`started_at` родителя не позже потомка, если оба известны), родитель не является оболочкой, терминалом или Windows-лаунчером, и идентичность продолжается: тот же нормализованный exe, либо тот же `desktop_id`, `flatpak_id`, `app_user_model_id` или `bundle_id`, либо не-GUI потомок в том же каталоге установки. Иначе узел сам становится якорем. Те же два `bash` остаются двумя группами. Помощники Chrome с общим bundle id или в одном дереве остаются вместе; чужой процесс с другим exe и `ppid` вне этого дерева — отдельно.
+- **Exact** — каждый PID в своей группе (`pid:{pid}`).
+
+В режимах `ProcessTree` и `Exact` поле `AppGroup.id` равно этому ключу, а не пути exe. Иначе две группы `bash` оставались бы с одним `id`. В режиме `App` `id` по-прежнему стабильная идентичность приложения (desktop, AUMID, bundle id, путь).
+
+```rust
+impl SnapshotOptions {
+    pub const fn picker() -> Self {
+        Self {
+            include_background: false,
+            include_processes: true,
+            include_stats: false,
+            include_system: false,
+            grouping: GroupingMode::App,
+        }
+    }
+}
+```
+
+`picker()` — снимок для выбора приложения в VPN-интерфейсе: только GUI-группы, со списком процессов (чтобы были видны помощники и командная строка), без телеметрии и без полностью системных групп, группировка `App`.
+
+```rust
+pub fn group_for_pid(&mut self, pid: u32, options: SnapshotOptions) -> Result<Option<AppGroup>>;
+pub fn find(&mut self, query: &FindQuery, options: SnapshotOptions) -> Result<Vec<AppGroup>>;
+pub fn process_tree(&mut self, root_pid: u32) -> Result<ProcessTreeNode>;
+
+pub struct FindQuery {
+    pub text: Option<String>,
+    pub pid: Option<u32>,
+    pub desktop_id: Option<String>,
+    pub flatpak_id: Option<String>,
+    pub app_user_model_id: Option<String>,
+    pub bundle_id: Option<String>,
+}
+
+pub struct ProcessTreeNode {
+    pub process: ProcessInfo,
+    pub children: Vec<ProcessTreeNode>,
+}
+```
+
+- `group_for_pid` делает один `snapshot(options)` и возвращает группу, в чьих `pids` есть этот PID, либо `Ok(None)`. Фильтры `include_background` и `include_system` применяются раньше поиска, поэтому скрытая группа даёт `None`.
+- `find` тоже сначала снимает снимок с переданными `options`, затем оставляет группы, которые удовлетворяют всем заданным (`Some`) полям `FindQuery` одновременно. Пустой запрос (все поля `None`) возвращает все группы этого снимка. `text` ищется без учёта регистра как подстрока имени группы, её `id`, имени процесса, пути exe (группы или процесса) или отдельного элемента `cmdline`. Имена процессов, их пути и `cmdline` берутся из `processes`, поэтому для поиска по командной строке нужен `include_processes` (как в `picker()`). `pid` оставляет группы, содержащие этот PID. Платформенные id сравниваются точно: `desktop_id` и `flatpak_id` — с `PlatformMeta::Linux`, `app_user_model_id` — с `PlatformMeta::Windows`, `bundle_id` — с `PlatformMeta::Macos`. Группа другой ОС не проходит такой фильтр. `text` сами платформенные id не просматривает.
+- `process_tree` снимает полный снимок (`SnapshotOptions::full()` с `grouping: Exact`, чтобы в снимке был каждый процесс) и возвращает `ProcessTreeNode` для `root_pid` вместе с потомками по PPID. Предки в узел не входят. Дети каждого узла отсортированы по PID. Родитель вне снимка делает процесс корнем леса; запрос такого PID всё равно возвращает его и его потомков. Циклы и ссылка PPID на себя обрезаются, обход не зацикливается. Если PID нет в снимке, метод возвращает `ProcsError::Platform` с текстом `process {pid} not found`.
 
 ### Данные снимка
 
@@ -62,7 +128,7 @@ pub struct SnapshotOptions {
 - `OsKind`: `Linux`, `Windows` или `Macos` (в JSON — `linux`/`windows`/`macos`). Сбор данных реализован для Linux, Windows и macOS. На macOS-сборке `OsKind::Macos` больше не даёт автоматический `ProcsError::Platform`. На остальных платформах `snapshot` и `process_details` возвращают `ProcsError::Platform`.
 - `IconData`: `Png(Vec<u8>)`, `Rgba { width, height, bytes }` (плотный RGBA, 4 байта на пиксель) или `Svg(Vec<u8>)`.
 
-Все перечисленные типы данных, включая `PlatformMeta`, `LinuxAppMeta`, `WindowsAppMeta`, `ProcsError` и `SnapshotOptions`, реализуют `Serialize`, `Deserialize`, `Debug` и `Clone`.
+Все перечисленные типы данных, включая `PlatformMeta`, `LinuxAppMeta`, `WindowsAppMeta`, `MacosAppMeta`, `GroupingMode`, `FindQuery`, `ProcessTreeNode`, `ProcsError` и `SnapshotOptions`, реализуют `Serialize`, `Deserialize`, `Debug` и `Clone`.
 
 ### Владельцы и системные процессы
 
@@ -270,9 +336,11 @@ Windows:
 cargo run -p procs-cli -- list
 cargo run -p procs-cli -- list --json
 cargo run -p procs-cli -- list --all --stats --hide-system
+cargo run -p procs-cli -- list --grouping process_tree
 cargo run -p procs-cli -- details 1234 --json
 cargo run -p procs-cli -- watch --interval-ms 1000
+cargo run -p procs-cli -- watch --grouping exact
 cargo run --example demo
 ```
 
-`--stats` также включает детализацию процессов. `details` запрашивает один PID, `watch` непрерывно выводит дельты (Ctrl+C для выхода). Демо — минималистичный диспетчер задач с категориями «Приложения», «Фоновые процессы» и «Системные процессы». По умолчанию показываются основные процессы GUI-программ текущего пользователя; переключатель «Дерево процессов» раскрывает дочерние PID через PPID на обеих ОС. Поиск по имени, PID и командной строке автоматически показывает совпадения, их предков и потомков. Таблица поддерживает сортировку, иконки с фиксированным местом под отсутствующую иконку, завершение одного процесса или дерева с подтверждением и окно подробной информации. Снимок обновляется каждые 1,5 секунды.
+`--stats` также включает детализацию процессов. `--grouping` на `list` и `watch` принимает `app` (по умолчанию), `process_tree` или `exact`. `list --json` по-прежнему печатает один `AppSnapshot` без отдельной формы JSON. `details` запрашивает один PID, `watch` непрерывно выводит дельты (Ctrl+C для выхода). Демо — минималистичный диспетчер задач с категориями «Приложения», «Фоновые процессы» и «Системные процессы». По умолчанию показываются основные процессы GUI-программ текущего пользователя; переключатель «Дерево процессов» раскрывает дочерние PID через PPID на обеих ОС. Поиск по имени, PID и командной строке автоматически показывает совпадения, их предков и потомков. Таблица поддерживает сортировку, иконки с фиксированным местом под отсутствующую иконку, завершение одного процесса или дерева с подтверждением и окно подробной информации. Снимок обновляется каждые 1,5 секунды.
