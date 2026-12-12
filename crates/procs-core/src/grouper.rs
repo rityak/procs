@@ -154,10 +154,16 @@ pub(crate) fn group_processes(
                         .find_map(|entry| entry.file_description.clone())
                 })
                 .unwrap_or_else(|| display_name(&representative.process));
-            let icon_key = representative
-                .icon_key
-                .clone()
-                .or_else(|| group.iter().find_map(|entry| entry.icon_key.clone()));
+            let shell_representative =
+                is_shell_or_interpreter_exe(representative.process.exe_path.as_deref());
+            let icon_key = if shell_representative {
+                None
+            } else {
+                representative
+                    .icon_key
+                    .clone()
+                    .or_else(|| group.iter().find_map(|entry| entry.icon_key.clone()))
+            };
             let id = stable_id(representative, &key, os);
             let mut pids: Vec<u32> = group.iter().map(|entry| entry.process.pid).collect();
             pids.sort_unstable();
@@ -189,7 +195,12 @@ pub(crate) fn group_processes(
                     is_uwp: group.iter().any(|entry| entry.is_uwp),
                 }),
                 OsKind::Macos => PlatformMeta::Macos(MacosAppMeta {
-                    bundle_id: representative.bundle_id.clone(),
+                    // A shell split out of an .app must not keep the app bundle id.
+                    bundle_id: if shell_representative {
+                        None
+                    } else {
+                        representative.bundle_id.clone().filter(|id| !id.is_empty())
+                    },
                 }),
             };
             AppGroup {
@@ -1139,8 +1150,11 @@ mod tests {
         assert!(apps
             .iter()
             .any(|app| app.id == "com.google.Chrome" && app.pids == vec![100]));
-        assert!(apps
-            .iter()
-            .any(|app| app.pids == vec![101] && app.id != "com.google.Chrome"));
+        let python = apps.iter().find(|app| app.pids == vec![101]).unwrap();
+        assert_ne!(python.id, "com.google.Chrome");
+        match &python.platform {
+            PlatformMeta::Macos(meta) => assert!(meta.bundle_id.is_none()),
+            other => panic!("unexpected platform: {other:?}"),
+        }
     }
 }

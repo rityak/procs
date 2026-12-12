@@ -8,7 +8,7 @@
 //! `sys/vm.h`). Sizes below are the LP64 layout (296 + 352 = 648).
 
 use super::{timestamp_ms, Provider, RawSnapshot};
-use crate::grouper::ProcessEntry;
+use crate::grouper::{is_shell_or_interpreter_exe, ProcessEntry};
 use crate::macos_logic::{
     bundle_id_from_plist, is_outer_main_executable, outermost_app_bundle, parse_procargs2,
 };
@@ -361,8 +361,14 @@ impl MacosProvider {
         euid: u32,
     ) -> Identity {
         let uid = info.kp_eproc.e_ucred.cr_uid;
+        let interpreter = is_shell_or_interpreter_exe(exe_path);
         let (bundle_path, bundle_id, is_gui) = bundle_fields(exe_path, bundles);
-        let icon_key = bundle_id.as_ref().and_then(|id| icon_key_for(id));
+        let (bundle_path, bundle_id, icon_key) = if interpreter {
+            (None, None, None)
+        } else {
+            let icon_key = bundle_id.as_ref().and_then(|id| icon_key_for(id));
+            (bundle_path, bundle_id, icon_key)
+        };
         Identity {
             ppid: u32::try_from(info.kp_eproc.e_ppid).ok(),
             name: process_name(&info.kp_proc.p_comm, exe_path),
