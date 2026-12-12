@@ -160,7 +160,12 @@ pub(crate) fn group_processes(
                 .icon_key
                 .clone()
                 .or_else(|| group.iter().find_map(|entry| entry.icon_key.clone()));
-            let id = stable_id(representative, &key, os);
+            // App keeps a durable identity. Tree and exact groups must not share that
+            // identity, or two bash processes split by pid still look like one app.
+            let id = match mode {
+                GroupingMode::App => stable_id(representative, &key, os),
+                GroupingMode::ProcessTree | GroupingMode::Exact => key.clone(),
+            };
             let mut pids: Vec<u32> = group.iter().map(|entry| entry.process.pid).collect();
             pids.sort_unstable();
             let stats = include_stats.then(|| GroupStats {
@@ -1270,6 +1275,8 @@ mod tests {
         assert_eq!(tree.len(), 2);
         assert!(tree.iter().any(|group| group.pids == vec![10]));
         assert!(tree.iter().any(|group| group.pids == vec![20]));
+        assert_ne!(tree[0].id, tree[1].id);
+        assert!(tree.iter().all(|group| group.id.starts_with("pidtree:")));
     }
 
     #[test]
@@ -1298,6 +1305,9 @@ mod tests {
         );
         assert_eq!(apps.len(), 4);
         assert!(apps.iter().all(|app| app.pids.len() == 1));
+        let mut ids = apps.iter().map(|app| app.id.as_str()).collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["pid:30", "pid:31", "pid:32", "pid:40"]);
         let mut pids = apps
             .iter()
             .flat_map(|app| app.pids.iter().copied())
