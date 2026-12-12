@@ -246,6 +246,29 @@ Windows:
 }
 ```
 
+## RuleSpec
+
+`rule_spec_from_group(&group, scope)` строит сериализуемое правило из `AppGroup`: `schema_version` равен `1`, `durable_id` копируется из `AppGroup.id`, `display_name` — из имени группы. `scope` — `app`, `process_tree` или `exact`. `include_future_members` равен `true` только для `RuleScope::App`. Матчер в JSON несёт тег `kind` и поле `value`. Сценарий пикера, граница с ядром и отображение в `PROCESS-NAME` / `PROCESS-PATH` — в [docs/INTEGRATION.md](INTEGRATION.md).
+
+```json
+{
+  "schema_version": 1,
+  "durable_id": "org.mozilla.firefox",
+  "display_name": "Firefox",
+  "scope": "app",
+  "include_future_members": true,
+  "matchers": [
+    { "kind": "desktop_id", "value": "firefox.desktop" },
+    { "kind": "flatpak_id", "value": "org.mozilla.firefox" },
+    { "kind": "exe_path", "value": "/usr/lib/firefox/firefox" },
+    { "kind": "exe_name", "value": "firefox" },
+    { "kind": "path_prefix", "value": "/usr/lib/firefox" }
+  ]
+}
+```
+
+Остальные значения `kind`: `aumid`, `bundle_id`.
+
 ## CLI и демо
 
 ```text

@@ -9,10 +9,12 @@ mod grouper;
 mod icons;
 mod model;
 mod platform;
+mod rules;
 mod stream;
 
 pub use error::{ProcsError, Result};
 pub use model::*;
+pub use rules::*;
 pub use stream::ProcessStream;
 
 use grouper::group_processes;
