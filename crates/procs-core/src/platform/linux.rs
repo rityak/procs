@@ -147,6 +147,8 @@ impl LinuxProvider {
                 session_id: None,
                 is_uwp: false,
                 started_at_ms: None,
+                bundle_id: None,
+                bundle_path: None,
             });
             samples.insert(
                 pid,

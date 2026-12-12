@@ -3,9 +3,7 @@ use crate::model::{
     WindowsAppMeta,
 };
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub(crate) struct ProcessEntry {
@@ -23,6 +21,10 @@ pub(crate) struct ProcessEntry {
     pub session_id: Option<u32>,
     pub is_uwp: bool,
     pub started_at_ms: Option<u64>,
+    pub bundle_id: Option<String>,
+    /// Outermost `.app` directory. Grouping keys off [`Self::bundle_id`].
+    #[allow(dead_code)]
+    pub bundle_path: Option<PathBuf>,
 }
 
 impl ProcessEntry {
@@ -51,6 +53,8 @@ impl ProcessEntry {
             session_id: None,
             is_uwp: false,
             started_at_ms: None,
+            bundle_id: None,
+            bundle_path: None,
         }
     }
 }
@@ -129,7 +133,7 @@ pub(crate) fn group_processes(
                 .filter(|id| !id.is_empty())
                 .map(|id| format!("aumid:{}", id.to_lowercase()))
                 .unwrap_or_else(|| fallback_key(&entries, &by_pid, index, os)),
-            OsKind::Macos => fallback_key(&entries, &by_pid, index, os),
+            OsKind::Macos => macos_group_key(&entries, &by_pid, index, entry, os),
         };
         grouped.entry(key).or_default().push(entry.clone());
     }
@@ -184,7 +188,9 @@ pub(crate) fn group_processes(
                     session_id: representative.session_id,
                     is_uwp: group.iter().any(|entry| entry.is_uwp),
                 }),
-                OsKind::Macos => PlatformMeta::Macos(MacosAppMeta::default()),
+                OsKind::Macos => PlatformMeta::Macos(MacosAppMeta {
+                    bundle_id: representative.bundle_id.clone(),
+                }),
             };
             AppGroup {
                 id,
@@ -211,6 +217,24 @@ pub(crate) fn group_processes(
             .then_with(|| left.id.cmp(&right.id))
     });
     apps
+}
+
+fn macos_group_key(
+    entries: &[ProcessEntry],
+    by_pid: &HashMap<u32, usize>,
+    index: usize,
+    entry: &ProcessEntry,
+    os: OsKind,
+) -> String {
+    if is_shell_or_interpreter_exe(entry.process.exe_path.as_deref()) {
+        return fallback_key(entries, by_pid, index, os);
+    }
+    entry
+        .bundle_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("bundle:{id}"))
+        .unwrap_or_else(|| fallback_key(entries, by_pid, index, os))
 }
 
 fn linux_group_key(
@@ -635,12 +659,23 @@ fn stable_id(entry: &ProcessEntry, fallback: &str, os: OsKind) -> String {
                     .and_then(|path| normalized_exe(Some(path), os))
             })
             .unwrap_or_else(|| fallback.to_owned()),
-        OsKind::Macos => entry
-            .process
-            .exe_path
-            .as_deref()
-            .and_then(|path| normalized_exe(Some(path), os))
-            .unwrap_or_else(|| fallback.to_owned()),
+        OsKind::Macos => {
+            // A shell inside an .app must not reuse the application's id.
+            let bundled = entry
+                .bundle_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .filter(|_| !is_shell_or_interpreter_exe(entry.process.exe_path.as_deref()));
+            bundled
+                .or_else(|| {
+                    entry
+                        .process
+                        .exe_path
+                        .as_deref()
+                        .and_then(|path| normalized_exe(Some(path), os))
+                })
+                .unwrap_or_else(|| fallback.to_owned())
+        }
     }
 }
 
@@ -1022,5 +1057,90 @@ mod tests {
             }
             other => panic!("unexpected platform: {other:?}"),
         }
+    }
+
+    #[test]
+    fn macos_bundle_groups_chrome_with_its_helper_and_keeps_other_apps_and_shells() {
+        let mut chrome = ProcessEntry::bare(
+            100,
+            Some(1),
+            "Google Chrome",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        );
+        chrome.is_gui = true;
+        chrome.bundle_id = Some("com.google.Chrome".to_owned());
+        chrome.bundle_path = Some(PathBuf::from("/Applications/Google Chrome.app"));
+        chrome.icon_key = Some("macos:bundle:com.google.Chrome".to_owned());
+        let mut helper = ProcessEntry::bare(
+            101,
+            Some(100),
+            "Google Chrome Helper",
+            "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper",
+        );
+        helper.bundle_id = Some("com.google.Chrome".to_owned());
+        let mut firefox = ProcessEntry::bare(
+            200,
+            Some(1),
+            "firefox",
+            "/Applications/Firefox.app/Contents/MacOS/firefox",
+        );
+        firefox.is_gui = true;
+        firefox.bundle_id = Some("org.mozilla.firefox".to_owned());
+        let shell = ProcessEntry::bare(102, Some(100), "zsh", "/bin/zsh");
+
+        let apps = group_processes(
+            vec![chrome, helper, firefox, shell],
+            OsKind::Macos,
+            true,
+            false,
+        );
+        assert_eq!(apps.len(), 3);
+        let chrome = apps
+            .iter()
+            .find(|app| app.id == "com.google.Chrome")
+            .unwrap();
+        assert_eq!(chrome.pids, vec![100, 101]);
+        assert!(chrome.is_gui);
+        match &chrome.platform {
+            PlatformMeta::Macos(meta) => {
+                assert_eq!(meta.bundle_id.as_deref(), Some("com.google.Chrome"));
+            }
+            other => panic!("unexpected platform: {other:?}"),
+        }
+        let firefox = apps
+            .iter()
+            .find(|app| app.id == "org.mozilla.firefox")
+            .unwrap();
+        assert_eq!(firefox.pids, vec![200]);
+        let shell = apps.iter().find(|app| app.pids == vec![102]).unwrap();
+        assert_ne!(shell.id, "com.google.Chrome");
+    }
+
+    #[test]
+    fn macos_interpreter_with_a_bundle_id_is_not_swallowed_by_the_app() {
+        let mut chrome = ProcessEntry::bare(
+            100,
+            Some(1),
+            "Google Chrome",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        );
+        chrome.is_gui = true;
+        chrome.bundle_id = Some("com.google.Chrome".to_owned());
+        let mut python = ProcessEntry::bare(
+            101,
+            Some(100),
+            "python3",
+            "/Applications/Google Chrome.app/Contents/MacOS/python3",
+        );
+        python.bundle_id = Some("com.google.Chrome".to_owned());
+
+        let apps = group_processes(vec![chrome, python], OsKind::Macos, false, false);
+        assert_eq!(apps.len(), 2);
+        assert!(apps
+            .iter()
+            .any(|app| app.id == "com.google.Chrome" && app.pids == vec![100]));
+        assert!(apps
+            .iter()
+            .any(|app| app.pids == vec![101] && app.id != "com.google.Chrome"));
     }
 }

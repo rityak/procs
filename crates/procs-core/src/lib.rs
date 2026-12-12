@@ -1,4 +1,4 @@
-//! Application-centric process snapshots for Linux and Windows.
+//! Application-centric process snapshots for Linux, Windows, and macOS.
 //!
 //! [`ProcsMonitor`] groups operating-system processes into [`AppGroup`] values.
 //! The unified fields are platform-independent; OS metadata stays in
@@ -7,6 +7,7 @@
 mod error;
 mod grouper;
 mod icons;
+mod macos_logic;
 mod model;
 mod platform;
 mod stream;

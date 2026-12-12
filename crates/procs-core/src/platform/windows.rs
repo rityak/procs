@@ -235,6 +235,8 @@ impl WindowsProvider {
             session_id,
             is_uwp,
             started_at_ms,
+            bundle_id: None,
+            bundle_path: None,
         });
     }
 

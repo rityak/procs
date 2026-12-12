@@ -1,12 +1,12 @@
 # API `procs-core`
 
-`procs` превращает процессы ОС в приложения: сгруппированный снимок содержит PID, единый путь к исполняемому файлу, имя, GUI-признак, необязательную телеметрию и отложенную иконку. Поддерживаются Linux и Windows 10/11.
+`procs` превращает процессы ОС в приложения: сгруппированный снимок содержит PID, единый путь к исполняемому файлу, имя, GUI-признак, необязательную телеметрию и отложенную иконку. Поддерживаются Linux, Windows 10/11 и macOS.
 
 ## Архитектура
 
-**Unified Core** — `AppSnapshot`, `AppGroup`, `ProcessInfo`, `ProcessStats`, `GroupStats`, `SnapshotOptions` и `IconData`. Эти типы одинаковы на обеих ОС, сериализуются через Serde и не требуют `cfg` в прикладном коде.
+**Unified Core** — `AppSnapshot`, `AppGroup`, `ProcessInfo`, `ProcessStats`, `GroupStats`, `SnapshotOptions` и `IconData`. Эти типы одинаковы на поддерживаемых ОС, сериализуются через Serde и не требуют `cfg` в прикладном коде.
 
-**Platform Edge** — поле `AppGroup.platform: PlatformMeta`. `PlatformMeta::Linux` содержит cgroup, desktop ID, Flatpak ID и UID; `PlatformMeta::Windows` — AUMID, PE-метаданные, session ID и UWP-признак. Платформенные Win32/`/proc` типы не входят в публичный API.
+**Platform Edge** — поле `AppGroup.platform: PlatformMeta`. `PlatformMeta::Linux` содержит cgroup, desktop ID, Flatpak ID и UID; `PlatformMeta::Windows` — AUMID, PE-метаданные, session ID и UWP-признак; `PlatformMeta::Macos` — bundle id внешнего `.app`. Платформенные Win32/`/proc`/libproc типы не входят в публичный API.
 
 `ProcsMonitor` владеет платформенным коллектором, историей CPU-замеров и кэшем иконок. Снимок не содержит пиксели иконки: сначала вызывается `snapshot`, затем `get_icon` только для видимых в UI элементов.
 
@@ -59,7 +59,7 @@ pub struct SnapshotOptions {
 - `AppSnapshot`: `timestamp_ms` (Unix time в миллисекундах), `os: OsKind`, `apps: Vec<AppGroup>`.
 - `AppGroup`: стабильный нормализованный `id`, человекочитаемое `name`, основной `exe_path`, `is_gui`, `owner`, отсортированные `pids`, необязательные `processes`/`stats`, `icon_key` и `platform`.
 - `ProcessInfo`: `pid`, `ppid`, имя, путь, аргументы `cmdline`, `owner: ProcessOwner` и необязательные статистики. На Windows без дополнительных привилегированных WMI-запросов `cmdline` содержит доступный путь к образу как первый элемент.
-- `OsKind`: `Linux`, `Windows` или `Macos` (в JSON — `linux`/`windows`/`macos`; сбор данных реализован для Linux и Windows, на остальных платформах `snapshot`/`process_details` возвращают `ProcsError::Platform`).
+- `OsKind`: `Linux`, `Windows` или `Macos` (в JSON — `linux`/`windows`/`macos`). Сбор данных реализован для Linux, Windows и macOS. На macOS-сборке `OsKind::Macos` больше не даёт автоматический `ProcsError::Platform`. На остальных платформах `snapshot` и `process_details` возвращают `ProcsError::Platform`.
 - `IconData`: `Png(Vec<u8>)`, `Rgba { width, height, bytes }` (плотный RGBA, 4 байта на пиксель) или `Svg(Vec<u8>)`.
 
 Все перечисленные типы данных, включая `PlatformMeta`, `LinuxAppMeta`, `WindowsAppMeta`, `ProcsError` и `SnapshotOptions`, реализуют `Serialize`, `Deserialize`, `Debug` и `Clone`.
@@ -72,7 +72,7 @@ pub struct SnapshotOptions {
 
 ### Детали процесса
 
-`process_details(pid)` читает один процесс по требованию и не сбрасывает историю CPU снимков. При включённом Cargo-флаге `control` доступен `terminate_process(pid)` (по умолчанию отключён, чтобы читающие мониторы не тянули управление процессами); он запрашивает завершение через SIGTERM на Linux и `TerminateProcess` на Windows и отклоняет системные PID (`<= 1` на Linux, `<= 4` на Windows). `ProcessDetails` содержит базовый `ProcessInfo`, `started_at_ms`, `state`, накопленные user/kernel CPU в миллисекундах, `DetailedMemory`, `IoStats`, число потоков и открытых дескрипторов (Linux) или handles (Windows), приоритет и дочерние PID. Linux дополнительно возвращает UID, GID, cgroup и nice; Windows — session ID и priority class. Недоступные отдельные поля равны `None`; завершение самого запрошенного процесса возвращает ошибку.
+`process_details(pid)` читает один процесс по требованию и не сбрасывает историю CPU снимков. При включённом Cargo-флаге `control` доступен `terminate_process(pid)` (по умолчанию отключён, чтобы читающие мониторы не тянули управление процессами); он запрашивает завершение через SIGTERM на Linux и macOS и `TerminateProcess` на Windows и отклоняет системные PID (`<= 1` на Linux и macOS, `<= 4` на Windows). `ProcessDetails` содержит базовый `ProcessInfo`, `started_at_ms`, `state`, накопленные user/kernel CPU в миллисекундах, `DetailedMemory`, `IoStats`, число потоков и открытых дескрипторов (Linux) или handles (Windows), приоритет и дочерние PID. Linux дополнительно возвращает UID, GID, cgroup и nice; Windows — session ID и priority class. Недоступные отдельные поля равны `None`; завершение самого запрошенного процесса возвращает ошибку.
 
 ### Потоковые обновления
 
@@ -125,8 +125,23 @@ while let Ok(update) = stream.recv() {
 | RSS | `VmRSS` | `K32GetProcessMemoryInfo` | `0` у процесса при включённой телеметрии |
 | CPU | Дельта jiffies и `/proc/stat` | Дельта `GetProcessTimes` и времени | `0` для нового/недоступного процесса |
 | Иконка | `Icon=`, XDG icons/pixmaps, Flatpak; PNG или SVG | `ExtractIconExW`, HICON → RGBA | `Ok(None)`; отрицательный результат кэшируется |
+| Bundle id (macOS) | Не применимо | Не применимо | Внешний `.app`; вложенные helper делят тот же id. Ключ `macos:bundle:{id}`, пиксели `Ok(None)` |
 
-На Linux учитываются `XDG_DATA_DIRS`, `XDG_DATA_HOME`, `~/.local/share/applications`, `/usr/share/applications`, Flatpak exports и Snap. Desktop-идентичность имеет приоритет над унаследованным чужим scope: например, Chrome, запущенный из графической оболочки, не сливается с ней, а его renderer/crashpad-процессы остаются в группе Chrome. `NoDisplay=true` само по себе не делает процесс GUI. На Windows пути нормализуются без учёта регистра; на Linux регистр сохраняется.
+На Linux учитываются `XDG_DATA_DIRS`, `XDG_DATA_HOME`, `~/.local/share/applications`, `/usr/share/applications`, Flatpak exports и Snap. Desktop-идентичность имеет приоритет над унаследованным чужим scope: например, Chrome, запущенный из графической оболочки, не сливается с ней, а его renderer/crashpad-процессы остаются в группе Chrome. `NoDisplay=true` само по себе не делает процесс GUI. На Windows пути нормализуются без учёта регистра; на Linux и macOS регистр сохраняется.
+
+## macOS
+
+На сборке `target_os = "macos"` провайдер возвращает процессы: PID, PPID, имя (`comm`, иначе имя файла), путь исполняемого файла (`proc_pidpath`), командную строку (best-effort `KERN_PROCARGS2`; при ошибке — путь exe одним элементом или пустой список), владельца, время старта, а при `include_stats` — RSS и долю CPU всей машины от 0 до 100 (ноль до второго замера). Владелец: UID 0 — `System`, UID равен `geteuid()` — `CurrentUser`, иначе `OtherUser`; имя берётся через `getpwuid_r`, если оно доступно. Исчезнувший процесс пропускается и не отменяет снимок. `OsKind::Macos` на этой сборке не превращается в автоматическую ошибку `ProcsError::Platform`.
+
+Идентификатор приложения — `CFBundleIdentifier` самого внешнего каталога `.app` на пути исполняемого файла. Вложенный helper (например, `Google Chrome Helper.app` внутри `Google Chrome.app`) получает тот же bundle id, поэтому группа Chrome включает вспомогательные процессы: выбор Chrome для VPN захватывает и их. Процесс без `.app` группируется по дереву исполняемого файла. Оболочка или интерпретатор не вливается в родительское приложение, даже если бинарь лежит внутри `.app`.
+
+`is_gui` истинен только у основного файла `{bundle}/Contents/MacOS/<file>`. Вложенный helper сам по себе не GUI; группа становится GUI, если хотя бы один её процесс — такой основной файл.
+
+`Info.plist` читается как текст (lossy UTF-8) и сканируется как XML. Бинарный plist этим сканером не разбирается: у такого процесса bundle id пуст, и группировка идёт по пути exe.
+
+Ключ иконки — `macos:bundle:{bundle id}`, когда идентификатор есть. `load_icon` для ключей с префиксом `macos:` возвращает `Ok(None)`: пиксели `.icns` намеренно ещё не декодируются. Пустой ключ и ключ без этого префикса — `InvalidIconKey`.
+
+Живое поведение реализовано, но системные вызовы закрыты `cfg(target_os = "macos")` и в CI на Linux не исполняются. Здесь проверяются разбор пути, XML plist и группировка уже заполненных записей.
 
 ## Пример 1: Tauri / Split Tunneling
 
@@ -177,6 +192,9 @@ fn print_task_manager() -> procs_core::Result<()> {
             }
             PlatformMeta::Windows(meta) => {
                 println!("AUMID={:?}, company={:?}", meta.app_user_model_id, meta.company_name);
+            }
+            PlatformMeta::Macos(meta) => {
+                println!("bundle={:?}", meta.bundle_id);
             }
         }
         for process in app.processes {
