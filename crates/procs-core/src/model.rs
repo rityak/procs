@@ -228,6 +228,17 @@ impl SnapshotOptions {
         }
     }
 
+    /// One group per PID, including background and system processes, without CPU sampling.
+    pub const fn process_picker() -> Self {
+        Self {
+            include_background: true,
+            include_processes: true,
+            include_stats: false,
+            include_system: true,
+            grouping: GroupingMode::Exact,
+        }
+    }
+
     /// Application picker: GUI groups, with member processes, without telemetry or system groups.
     pub const fn picker() -> Self {
         Self {

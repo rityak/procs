@@ -12,11 +12,13 @@ mod model;
 mod platform;
 mod rules;
 mod stream;
+mod tcp;
 
 pub use error::{ProcsError, Result};
 pub use model::*;
 pub use rules::*;
 pub use stream::ProcessStream;
+pub use tcp::tcp_connections_by_pid;
 
 use grouper::group_processes;
 use icons::IconCache;
